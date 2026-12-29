@@ -1,0 +1,22 @@
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    container_name: prepdeck-pgvector
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: prepdeck
+      POSTGRES_USER: prepdeck
+      POSTGRES_PASSWORD: prepdeck
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pgvector_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U prepdeck -d prepdeck || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+volumes:
+  pgvector_data:

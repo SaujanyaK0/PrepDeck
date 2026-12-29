@@ -1,5 +1,19 @@
-fastapi[standard]
+# Web API
+fastapi
+uvicorn[standard]
+python-multipart
+pydantic
+
+# Config & Environment
 python-dotenv
+
+# Database (PostgreSQL 17 + pgvector)
 psycopg[binary]
 pgvector
+
+# Document Parsing
 pypdf
+
+# Embeddings (pick at least one; keep only what you want installed)
+google-genai
+# sentence-transformers

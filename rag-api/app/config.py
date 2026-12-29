@@ -24,25 +24,24 @@ def _parse_csv(value: str | None, default: list[str]) -> list[str]:
 
 @dataclass(frozen=True)
 class Settings:
-    app_name:str
+    app_name: str
     app_env: str
     database_url: str
 
-    #embedding config
+    # Embedding configuration
     embedding_provider: str
     embedding_model: str
     embedding_dimensions: int
-    gemini_api_key: str | None 
+    gemini_api_key: str | None
 
-    #upload and chunking defaults
-    max_upload_size_mb = int
+    # Upload & chunking defaults
+    max_upload_size_mb: int
     allowed_extensions: list[str]
-    chunk_size: int 
-    chunk_overlap: int 
-
+    chunk_size: int
+    chunk_overlap: int
 
     @property
-    def max_upload_size_mb(self)->int:
+    def max_upload_size_bytes(self) -> int:
         return self.max_upload_size_mb * 1024 * 1024
 
 

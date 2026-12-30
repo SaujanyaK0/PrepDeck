@@ -264,15 +264,6 @@ The API initializes the `vector` extension and creates two tables at application
 
 The schema and field details are documented in [DOCUMENTATION.md](DOCUMENTATION.md).
 
-## Known implementation checks before relying on this snapshot
-
-The supplied directory record contains two apparent model-field naming/keyword inconsistencies that should be corrected and tested:
-
-1. `MaterialUploadMetadata` uses `Field(derault=None, ...)`; the keyword appears intended to be `default=None`.
-2. `DocumentChunk` declares `chuck_index`, while the chunker constructs it using `chunk_index`. These names need to match or chunk creation will fail validation.
-
-Also verify that the actual source files match the supplied directory record, run automated tests, and confirm the Gemini model's requested output dimensions are supported. The snapshot does not show a retrieval query, answer-generation route, authentication, or chat implementation; embeddings being stored does not by itself provide end-user RAG question answering.
-
 ## Development roadmap
 
 The original project scope identifies these next milestones:

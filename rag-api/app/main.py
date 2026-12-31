@@ -6,6 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.config import settings
 from app.db import init_db, ping_db
 from app.routes.materials import router as materials_router
+from app.routes.query import router as query_router
 
 
 @asynccontextmanager
@@ -25,6 +26,7 @@ app.add_middleware(
 )
 
 app.include_router(materials_router)
+app.include_router(query_router)
 
 
 @app.get("/health")

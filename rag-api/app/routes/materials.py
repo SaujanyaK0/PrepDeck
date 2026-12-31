@@ -1,4 +1,6 @@
 import json
+import logging
+import re
 from pathlib import Path
 from uuid import UUID
 
@@ -6,6 +8,7 @@ import psycopg
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
 from psycopg.rows import dict_row
 
+from app.config import settings
 from app.db import get_db
 from app.models.material import (
     MaterialListResponse,
@@ -23,12 +26,40 @@ from app.services.parser import (
     parse_document,
 )
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter(prefix="/materials", tags=["materials"])
 
 MATERIAL_COLUMNS = """
     id, filename, title, subject, content_type, file_size_bytes,
     status, chunk_count, error_message, created_at, updated_at
 """
+
+_READ_CHUNK_BYTES = 64 * 1024
+
+
+def _sanitize_filename(raw_name: str | None) -> str:
+    base = Path(raw_name or "untitled").name
+    cleaned = re.sub(r"[\x00-\x1f\x7f]", "", base).strip()
+    return cleaned or "untitled"
+
+
+async def _read_upload_with_limit(file: UploadFile, max_bytes: int) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+
+    while True:
+        block = await file.read(_READ_CHUNK_BYTES)
+        if not block:
+            break
+        total += len(block)
+        if total > max_bytes:
+            raise FileTooLargeError(
+                f"File exceeds maximum allowed size of {settings.max_upload_size_mb} MB."
+            )
+        chunks.append(block)
+
+    return b"".join(chunks)
 
 
 def _row_to_record(row: dict) -> MaterialRecord:
@@ -74,11 +105,26 @@ async def upload_material(
     subject: str | None = Form(default=None),
     conn: psycopg.Connection = Depends(get_db),
 ) -> MaterialUploadResponse:
-    filename = file.filename or "untitled"
+    filename = _sanitize_filename(file.filename)
     resolved_title = (title or Path(filename).stem).strip() or "Untitled Material"
     resolved_subject = subject.strip() if subject and subject.strip() else None
 
-    data = await file.read()
+    # Pre-check extension before buffering, then enforce byte limit while streaming.
+    ext = Path(filename).suffix.lower()
+    if ext not in settings.allowed_extensions:
+        allowed = ", ".join(settings.allowed_extensions)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported file type '{ext or 'none'}'. Allowed: {allowed}",
+        )
+
+    try:
+        data = await _read_upload_with_limit(file, settings.max_upload_size_bytes)
+    except FileTooLargeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=str(exc),
+        ) from exc
 
     # Create the material record in PROCESSING state so failures are traceable.
     with conn.cursor(row_factory=dict_row) as cur:
@@ -151,27 +197,34 @@ async def upload_material(
         )
 
     except UnsupportedFileError as exc:
+        logger.warning("Unsupported upload for material %s: %s", material_id, exc)
         _mark_failed(conn, material_id, str(exc))
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except FileTooLargeError as exc:
+        logger.warning("Oversized upload for material %s: %s", material_id, exc)
         _mark_failed(conn, material_id, str(exc))
         raise HTTPException(
             status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail=str(exc)
         ) from exc
     except EmptyDocumentError as exc:
+        logger.warning("Empty document for material %s: %s", material_id, exc)
         _mark_failed(conn, material_id, str(exc))
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
         ) from exc
     except DocumentParseError as exc:
+        logger.warning("Parse failure for material %s: %s", material_id, exc)
         _mark_failed(conn, material_id, str(exc))
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Failed to parse uploaded document.",
         ) from exc
     except EmbeddingError as exc:
+        logger.error("Embedding failure for material %s: %s", material_id, exc)
         _mark_failed(conn, material_id, str(exc))
         raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Embedding provider failed while processing material.",
         ) from exc
 
 

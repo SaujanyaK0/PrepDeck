@@ -24,16 +24,14 @@ def _validate_dimensions(vector: list[float], expected_dims: int) -> list[float]
     return vector
 
 
-@lru_cache(maxsize=1)
-def _get_gemini_client():
-    if not settings.gemini_api_key:
-        raise EmbeddingError("GEMINI_API_KEY is not configured.")
+@lru_cache(maxsize=4)
+def _get_gemini_client(api_key: str):
     from google import genai
 
-    return genai.Client(api_key=settings.gemini_api_key)
+    return genai.Client(api_key=api_key)
 
 
-@lru_cache(maxsize=1)
+@lru_cache(maxsize=2)
 def _get_local_model(model_name: str):
     try:
         from sentence_transformers import SentenceTransformer
@@ -45,10 +43,13 @@ def _get_local_model(model_name: str):
     return SentenceTransformer(model_name)
 
 
-def _embed_with_gemini(texts: list[str]) -> list[list[float]]:
+def _embed_with_gemini(texts: list[str], *, task_type: str) -> list[list[float]]:
+    if not settings.gemini_api_key:
+        raise EmbeddingError("GEMINI_API_KEY is not configured.")
+
     from google.genai import types
 
-    client = _get_gemini_client()
+    client = _get_gemini_client(settings.gemini_api_key)
     model = settings.embedding_model
     dims = settings.embedding_dimensions
     vectors: list[list[float]] = []
@@ -57,7 +58,7 @@ def _embed_with_gemini(texts: list[str]) -> list[list[float]]:
     if model == "gemini-embedding-001":
         config = types.EmbedContentConfig(
             output_dimensionality=dims,
-            task_type="RETRIEVAL_DOCUMENT",
+            task_type=task_type,
         )
 
     for text in texts:
@@ -96,20 +97,35 @@ def _embed_with_local(texts: list[str]) -> list[list[float]]:
     return vectors
 
 
+def _embed_texts(texts: list[str], *, task_type: str) -> list[list[float]]:
+    if not texts:
+        return []
+
+    provider = settings.embedding_provider
+    if provider == "gemini":
+        return _embed_with_gemini(texts, task_type=task_type)
+    if provider == "local":
+        return _embed_with_local(texts)
+    raise EmbeddingError(f"Unsupported EMBEDDING_PROVIDER '{provider}'.")
+
+
+def embed_query(query: str) -> list[float]:
+    """Embed a single retrieval query using the active provider and dimensions."""
+    cleaned = query.strip()
+    if not cleaned:
+        raise EmbeddingError("Query text cannot be empty.")
+
+    vectors = _embed_texts([cleaned], task_type="RETRIEVAL_QUERY")
+    return vectors[0]
+
+
 def embed_chunks(chunks: list[DocumentChunk]) -> list[DocumentChunk]:
     """Populate embedding vectors on each DocumentChunk in place and return the list."""
     if not chunks:
         return []
 
     texts = [chunk.content for chunk in chunks]
-    provider = settings.embedding_provider
-
-    if provider == "gemini":
-        vectors = _embed_with_gemini(texts)
-    elif provider == "local":
-        vectors = _embed_with_local(texts)
-    else:
-        raise EmbeddingError(f"Unsupported EMBEDDING_PROVIDER '{provider}'.")
+    vectors = _embed_texts(texts, task_type="RETRIEVAL_DOCUMENT")
 
     for chunk, vector in zip(chunks, vectors, strict=True):
         chunk.embedding = vector

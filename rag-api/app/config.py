@@ -38,6 +38,7 @@ class Settings:
     app_name: str
     app_env: str
     database_url: str
+    cors_origins: list[str]
 
     # Embedding configuration
     embedding_provider: str
@@ -57,6 +58,9 @@ class Settings:
     generation_model: str
     max_context_chars: int
 
+    # Maintenance
+    processing_stale_ttl_minutes: int
+
     @property
     def max_upload_size_bytes(self) -> int:
         return self.max_upload_size_mb * 1024 * 1024
@@ -70,6 +74,14 @@ def load_settings() -> Settings:
             "DATABASE_URL",
             "postgresql://prepdeck:prepdeck@localhost:5432/prepdeck",
         ),
+        # Browsers send origins without a trailing slash, so strip any.
+        cors_origins=[
+            origin.rstrip("/")
+            for origin in _parse_csv(
+                os.getenv("CORS_ORIGINS"),
+                ["http://localhost:3000", "http://127.0.0.1:3000"],
+            )
+        ],
         embedding_provider=os.getenv("EMBEDDING_PROVIDER", "gemini").strip().lower(),
         embedding_model=os.getenv("EMBEDDING_MODEL", "gemini-embedding-001").strip(),
         embedding_dimensions=_parse_int(
@@ -93,6 +105,9 @@ def load_settings() -> Settings:
         generation_model=os.getenv("GENERATION_MODEL", "gemini-2.5-flash").strip(),
         max_context_chars=_parse_int(
             os.getenv("MAX_CONTEXT_CHARS"), 12000, min_value=500
+        ),
+        processing_stale_ttl_minutes=_parse_int(
+            os.getenv("PROCESSING_STALE_TTL_MINUTES"), 15, min_value=1
         ),
     )
 

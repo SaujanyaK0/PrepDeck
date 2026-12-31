@@ -35,6 +35,9 @@ class MaterialRecord(BaseModel):
     status: MaterialStatus
     chunk_count: int = Field(default=0, ge=0)
     error_message: str | None = None
+    embedding_provider: str | None = None
+    embedding_model: str | None = None
+    embedding_dimensions: int | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -47,3 +50,9 @@ class MaterialUploadResponse(BaseModel):
 class MaterialListResponse(BaseModel):
     items: list[MaterialRecord]
     total: int = Field(ge=0)
+
+
+class MaterialDeleteResponse(BaseModel):
+    id: UUID
+    deleted_chunks: int = Field(ge=0)
+    message: str

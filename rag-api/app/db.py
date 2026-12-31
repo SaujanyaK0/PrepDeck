@@ -3,6 +3,7 @@ from contextlib import contextmanager
 
 import psycopg
 from pgvector.psycopg import register_vector
+from psycopg_pool import ConnectionPool
 
 from app.config import settings
 
@@ -39,25 +40,37 @@ CREATE INDEX IF NOT EXISTS idx_document_chunks_material_id
     ON document_chunks (material_id);
 """
 
+# Idempotent column additions for databases created before these fields existed.
+MIGRATION_SQL = """
+ALTER TABLE materials ADD COLUMN IF NOT EXISTS embedding_provider TEXT;
+ALTER TABLE materials ADD COLUMN IF NOT EXISTS embedding_model TEXT;
+ALTER TABLE materials ADD COLUMN IF NOT EXISTS embedding_dimensions INTEGER;
+ALTER TABLE materials ADD COLUMN IF NOT EXISTS user_id TEXT;
+CREATE INDEX IF NOT EXISTS idx_materials_user_id_created_at
+    ON materials (user_id, created_at DESC);
+"""
+
+_POOL_MIN_SIZE = 1
+_POOL_MAX_SIZE = 10
+_POOL_OPEN_TIMEOUT_SECONDS = 10.0
+
+_pool: ConnectionPool | None = None
+
 
 def _configure_connection(conn: psycopg.Connection) -> None:
-    conn.autocommit = False
     register_vector(conn)
+    # register_vector runs a query; the pool requires an idle connection.
+    conn.commit()
 
 
 @contextmanager
 def db_connection() -> Generator[psycopg.Connection, None, None]:
-    conn = psycopg.connect(settings.database_url)
-    try:
-        _configure_connection(conn)
-        yield conn
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
+    """Borrow a pooled connection; commit on success, roll back on error."""
+    if _pool is None:
+        raise RuntimeError("Database pool is not initialized. Call init_db() first.")
 
+    with _pool.connection() as conn:
+        yield conn
 
 
 def get_db() -> Generator[psycopg.Connection, None, None]:
@@ -67,13 +80,45 @@ def get_db() -> Generator[psycopg.Connection, None, None]:
 
 
 def init_db() -> None:
-    """Create required extensions, tables, and indexes."""
+    """Open the connection pool and create extensions, tables, columns, and indexes."""
+    global _pool
+
     # Ensure pgvector exists before registering the vector adapter on a fresh DB.
     with psycopg.connect(settings.database_url, autocommit=True) as bootstrap_conn:
         bootstrap_conn.execute("CREATE EXTENSION IF NOT EXISTS vector;")
 
-    with db_connection() as conn:
-        conn.execute(SCHEMA_SQL)
+    if _pool is None:
+        pool = ConnectionPool(
+            conninfo=settings.database_url,
+            min_size=_POOL_MIN_SIZE,
+            max_size=_POOL_MAX_SIZE,
+            configure=_configure_connection,
+            check=ConnectionPool.check_connection,
+            open=False,
+        )
+        try:
+            pool.open(wait=True, timeout=_POOL_OPEN_TIMEOUT_SECONDS)
+        except Exception:
+            pool.close()
+            raise
+        _pool = pool
+
+    try:
+        with db_connection() as conn:
+            conn.execute(SCHEMA_SQL)
+            conn.execute(MIGRATION_SQL)
+    except Exception:
+        close_db()
+        raise
+
+
+def close_db() -> None:
+    """Close the connection pool if it is open."""
+    global _pool
+
+    if _pool is not None:
+        _pool.close()
+        _pool = None
 
 
 def ping_db() -> bool:

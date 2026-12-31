@@ -2,6 +2,7 @@ import json
 import logging
 import re
 from pathlib import Path
+from typing import Any
 from uuid import UUID
 
 import psycopg
@@ -10,7 +11,9 @@ from psycopg.rows import dict_row
 
 from app.config import settings
 from app.db import get_db
+from app.deps import get_current_user_id
 from app.models.material import (
+    MaterialDeleteResponse,
     MaterialListResponse,
     MaterialRecord,
     MaterialStatus,
@@ -32,7 +35,9 @@ router = APIRouter(prefix="/materials", tags=["materials"])
 
 MATERIAL_COLUMNS = """
     id, filename, title, subject, content_type, file_size_bytes,
-    status, chunk_count, error_message, created_at, updated_at
+    status, chunk_count, error_message,
+    embedding_provider, embedding_model, embedding_dimensions,
+    created_at, updated_at
 """
 
 _READ_CHUNK_BYTES = 64 * 1024
@@ -73,8 +78,19 @@ def _row_to_record(row: dict) -> MaterialRecord:
         status=MaterialStatus(row["status"]),
         chunk_count=row["chunk_count"],
         error_message=row["error_message"],
+        embedding_provider=row["embedding_provider"],
+        embedding_model=row["embedding_model"],
+        embedding_dimensions=row["embedding_dimensions"],
         created_at=row["created_at"],
         updated_at=row["updated_at"],
+    )
+
+
+def _not_found() -> HTTPException:
+    # Also used for other users' materials, so their existence is not revealed.
+    return HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail="Study material not found.",
     )
 
 
@@ -87,9 +103,14 @@ def _mark_failed(conn: psycopg.Connection, material_id: UUID, message: str) -> N
             SET status = %s,
                 error_message = %s,
                 updated_at = NOW()
-            WHERE id = %s;
+            WHERE id = %s AND status = %s;
             """,
-            (MaterialStatus.FAILED.value, message[:1000], material_id),
+            (
+                MaterialStatus.FAILED.value,
+                message[:1000],
+                material_id,
+                MaterialStatus.PROCESSING.value,
+            ),
         )
     conn.commit()
 
@@ -103,6 +124,7 @@ async def upload_material(
     file: UploadFile = File(...),
     title: str | None = Form(default=None),
     subject: str | None = Form(default=None),
+    user_id: str = Depends(get_current_user_id),
     conn: psycopg.Connection = Depends(get_db),
 ) -> MaterialUploadResponse:
     filename = _sanitize_filename(file.filename)
@@ -131,9 +153,10 @@ async def upload_material(
         cur.execute(
             f"""
             INSERT INTO materials (
-                filename, title, subject, content_type, file_size_bytes, status
+                filename, title, subject, content_type, file_size_bytes, status,
+                embedding_provider, embedding_model, embedding_dimensions, user_id
             )
-            VALUES (%s, %s, %s, %s, %s, %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             RETURNING {MATERIAL_COLUMNS};
             """,
             (
@@ -143,6 +166,10 @@ async def upload_material(
                 file.content_type,
                 len(data),
                 MaterialStatus.PROCESSING.value,
+                settings.embedding_provider,
+                settings.embedding_model,
+                settings.embedding_dimensions,
+                user_id,
             ),
         )
         material_row = cur.fetchone()
@@ -183,12 +210,25 @@ async def upload_material(
                     chunk_count = %s,
                     error_message = NULL,
                     updated_at = NOW()
-                WHERE id = %s
+                WHERE id = %s AND status = %s
                 RETURNING {MATERIAL_COLUMNS};
                 """,
-                (MaterialStatus.PROCESSED.value, len(chunks), material_id),
+                (
+                    MaterialStatus.PROCESSED.value,
+                    len(chunks),
+                    material_id,
+                    MaterialStatus.PROCESSING.value,
+                ),
             )
             updated_row = cur.fetchone()
+
+        if updated_row is None:
+            # A stale reset ran while this upload was working: discard the chunks.
+            conn.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Material is no longer processing; upload results were discarded.",
+            )
         conn.commit()
 
         return MaterialUploadResponse(
@@ -231,36 +271,52 @@ async def upload_material(
 @router.get("", response_model=MaterialListResponse)
 def list_materials(
     subject: str | None = Query(default=None),
+    material_status: MaterialStatus | None = Query(default=None, alias="status"),
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    user_id: str = Depends(get_current_user_id),
     conn: psycopg.Connection = Depends(get_db),
 ) -> MaterialListResponse:
+    where_clauses = ["user_id = %(user_id)s"]
+    params: dict[str, Any] = {"user_id": user_id}
+
+    if subject and subject.strip():
+        where_clauses.append("LOWER(subject) = LOWER(%(subject)s)")
+        params["subject"] = subject.strip()
+
+    if material_status is not None:
+        where_clauses.append("status = %(status)s")
+        params["status"] = material_status.value
+
+    where_sql = f"WHERE {' AND '.join(where_clauses)}"
+
     with conn.cursor(row_factory=dict_row) as cur:
-        if subject and subject.strip():
-            cur.execute(
-                f"""
-                SELECT {MATERIAL_COLUMNS}
-                FROM materials
-                WHERE LOWER(subject) = LOWER(%s)
-                ORDER BY created_at DESC;
-                """,
-                (subject.strip(),),
-            )
-        else:
-            cur.execute(
-                f"""
-                SELECT {MATERIAL_COLUMNS}
-                FROM materials
-                ORDER BY created_at DESC;
-                """
-            )
+        cur.execute(
+            f"SELECT COUNT(*) AS total FROM materials {where_sql};",
+            params,
+        )
+        total = cur.fetchone()["total"]
+
+        cur.execute(
+            f"""
+            SELECT {MATERIAL_COLUMNS}
+            FROM materials
+            {where_sql}
+            ORDER BY created_at DESC, id DESC
+            LIMIT %(limit)s OFFSET %(offset)s;
+            """,
+            {**params, "limit": limit, "offset": offset},
+        )
         rows = cur.fetchall()
 
     items = [_row_to_record(row) for row in rows]
-    return MaterialListResponse(items=items, total=len(items))
+    return MaterialListResponse(items=items, total=total)
 
 
 @router.get("/{material_id}", response_model=MaterialRecord)
 def get_material(
     material_id: UUID,
+    user_id: str = Depends(get_current_user_id),
     conn: psycopg.Connection = Depends(get_db),
 ) -> MaterialRecord:
     with conn.cursor(row_factory=dict_row) as cur:
@@ -268,16 +324,105 @@ def get_material(
             f"""
             SELECT {MATERIAL_COLUMNS}
             FROM materials
-            WHERE id = %s;
+            WHERE id = %s AND user_id = %s;
             """,
-            (material_id,),
+            (material_id, user_id),
         )
         row = cur.fetchone()
 
     if not row:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Study material not found.",
-        )
+        raise _not_found()
 
     return _row_to_record(row)
+
+
+@router.post("/{material_id}/stale-reset", response_model=MaterialRecord)
+def reset_stale_material(
+    material_id: UUID,
+    user_id: str = Depends(get_current_user_id),
+    conn: psycopg.Connection = Depends(get_db),
+) -> MaterialRecord:
+    ttl_minutes = settings.processing_stale_ttl_minutes
+    error_message = (
+        f"Processing did not finish within {ttl_minutes} minute(s); "
+        "marked as failed by stale reset."
+    )
+
+    with conn.cursor(row_factory=dict_row) as cur:
+        # A single conditional UPDATE keeps the check and transition atomic.
+        cur.execute(
+            f"""
+            UPDATE materials
+            SET status = %s,
+                error_message = %s,
+                updated_at = NOW()
+            WHERE id = %s
+              AND user_id = %s
+              AND status = %s
+              AND updated_at < NOW() - make_interval(mins => %s::int)
+            RETURNING {MATERIAL_COLUMNS};
+            """,
+            (
+                MaterialStatus.FAILED.value,
+                error_message,
+                material_id,
+                user_id,
+                MaterialStatus.PROCESSING.value,
+                ttl_minutes,
+            ),
+        )
+        row = cur.fetchone()
+
+        if row is None:
+            cur.execute(
+                "SELECT status FROM materials WHERE id = %s AND user_id = %s;",
+                (material_id, user_id),
+            )
+            current = cur.fetchone()
+            if current is None:
+                raise _not_found()
+            if current["status"] == MaterialStatus.PROCESSING.value:
+                detail = (
+                    f"Material is still fresh; it can be reset after {ttl_minutes} minute(s)."
+                )
+            else:
+                detail = f"Material is not processing (status: {current['status']})."
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=detail)
+
+    conn.commit()
+    logger.warning("Reset stale material %s to failed.", material_id)
+    return _row_to_record(row)
+
+
+@router.delete("/{material_id}", response_model=MaterialDeleteResponse)
+def delete_material(
+    material_id: UUID,
+    user_id: str = Depends(get_current_user_id),
+    conn: psycopg.Connection = Depends(get_db),
+) -> MaterialDeleteResponse:
+    with conn.cursor() as cur:
+        # Check ownership and lock the row before touching its chunks.
+        cur.execute(
+            "SELECT id FROM materials WHERE id = %s AND user_id = %s FOR UPDATE;",
+            (material_id, user_id),
+        )
+        if cur.fetchone() is None:
+            raise _not_found()
+
+        cur.execute(
+            "DELETE FROM document_chunks WHERE material_id = %s;",
+            (material_id,),
+        )
+        deleted_chunks = cur.rowcount
+
+        cur.execute("DELETE FROM materials WHERE id = %s;", (material_id,))
+
+    # Commit before responding so success is only reported once the delete is saved.
+    conn.commit()
+    logger.info("Deleted material %s with %d chunk(s).", material_id, deleted_chunks)
+
+    return MaterialDeleteResponse(
+        id=material_id,
+        deleted_chunks=deleted_chunks,
+        message="Study material deleted.",
+    )

@@ -6,6 +6,7 @@ import psycopg
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from app.db import get_db
+from app.deps import get_current_user_id
 from app.models.query import Citation, QueryRequest, QueryResponse
 from app.services.embeddings import EmbeddingError
 from app.services.generator import GenerationError, generate_answer
@@ -19,11 +20,13 @@ router = APIRouter(tags=["query"])
 @router.post("/search", response_model=list[Citation])
 def search_chunks(
     payload: QueryRequest,
+    user_id: str = Depends(get_current_user_id),
     conn: psycopg.Connection = Depends(get_db),
 ) -> list[Citation]:
     try:
         chunks = retrieve_chunks(
             conn,
+            user_id=user_id,
             question=payload.question,
             subject=payload.subject,
             material_ids=payload.material_ids,
@@ -42,11 +45,13 @@ def search_chunks(
 @router.post("/query", response_model=QueryResponse)
 def query_materials(
     payload: QueryRequest,
+    user_id: str = Depends(get_current_user_id),
     conn: psycopg.Connection = Depends(get_db),
 ) -> QueryResponse:
     try:
         chunks = retrieve_chunks(
             conn,
+            user_id=user_id,
             question=payload.question,
             subject=payload.subject,
             material_ids=payload.material_ids,
